@@ -4,13 +4,12 @@
  * wired to the Linear + Notion MCP servers); this directory holds everything
  * that runs on the chat-platform side of the bot for this deployment.
  *
- * MULTI-PLATFORM: this single app drives Slack, Discord, Telegram, and/or
- * WhatsApp from one process. `@copilotkit/bot`'s `createBot` accepts an array
- * of adapters and starts them all, so we include each platform's adapter only
- * when its secrets are present. Drop in `SLACK_*` to run Slack, `DISCORD_*` for
- * Discord, `TELEGRAM_BOT_TOKEN` for Telegram, `WHATSAPP_*` for WhatsApp — or any
- * combination to run them at once. The rest of `app/` (tools, components, HITL,
- * rendering) is platform-agnostic and shared verbatim.
+ * SLACK-FOCUSED: this deployment runs on Slack via `@copilotkit/bot-slack`.
+ * (`createBot` accepts an array of adapters, so other platform adapters can
+ * be added back when their packages are available on the npm registry — the
+ * Discord/Telegram/WhatsApp adapters referenced by the upstream showcase are
+ * not published yet.) The rest of `app/` (tools, components, HITL, rendering)
+ * is platform-agnostic and shared verbatim.
  *
  * Defaults are not auto-applied — you spread them explicitly. That's
  * deliberate: there's no hidden behavior, and the canonical pattern is right
@@ -25,26 +24,10 @@ import {
   defaultSlackContext,
   SanitizingHttpAgent,
 } from "@copilotkit/bot-slack";
-import {
-  discord,
-  defaultDiscordTools,
-  defaultDiscordContext,
-} from "@copilotkit/bot-discord";
-import {
-  telegram,
-  defaultTelegramTools,
-  defaultTelegramContext,
-} from "@copilotkit/bot-telegram";
-import {
-  whatsapp,
-  defaultWhatsAppTools,
-  defaultWhatsAppContext,
-} from "@copilotkit/bot-whatsapp";
 import { appTools } from "./tools/index.js";
 import { appContext } from "./context/app-context.js";
 import { appCommands } from "./commands/index.js";
 import { senderContext } from "./sender-context.js";
-import { fileIssueSubmit, FILE_ISSUE_CALLBACK } from "./modals/file-issue.js";
 import { closeBrowser } from "./render/browser.js";
 
 const required = (name: string): string => {
@@ -84,14 +67,9 @@ async function main() {
         // `:wrench:` rows, or pane "is using `tool`…" status). Tools still run;
         // only the display is hidden.
         showToolStatus: false,
-        // Kite keeps DMs conversational and responds to explicit app mentions
-        // in channels/threads. Plain channel thread replies stay quiet unless
-        // they mention Kite again.
-        respondTo: {
-          directMessages: true,
-          appMentions: { reply: "thread" },
-          threadReplies: "mentionsOnly",
-        },
+        // Ingress routing uses the adapter's defaults: it answers DMs and
+        // explicit @mentions in channels/threads. (The `respondTo` fine-tuning
+        // option ships in a newer @copilotkit/bot-slack than is published.)
         // Assistant-pane behavior is ON by default; this just customizes it.
         // The greeting + chips show when a user opens the pane (matching the
         // app manifest's `assistant_view`); native streaming + status need no
@@ -115,66 +93,10 @@ async function main() {
     context.push(...defaultSlackContext);
   }
 
-  if (have("DISCORD_BOT_TOKEN", "DISCORD_APP_ID")) {
-    adapters.push(
-      discord({
-        botToken: required("DISCORD_BOT_TOKEN"),
-        appId: required("DISCORD_APP_ID"),
-        // Optional: register slash commands to one guild instantly during dev
-        // (global commands can take up to ~1h to propagate). Omit in prod.
-        guildId: process.env.DISCORD_GUILD_ID,
-      }),
-    );
-    tools.push(...defaultDiscordTools);
-    context.push(...defaultDiscordContext);
-  }
-
-  if (have("TELEGRAM_BOT_TOKEN")) {
-    // Telegram long-polls by default (no public URL / webhook setup needed).
-    // No greeting/suggestedPrompts: Telegram has no assistant-pane surface.
-    adapters.push(telegram({ token: required("TELEGRAM_BOT_TOKEN") }));
-    tools.push(...defaultTelegramTools);
-    context.push(...defaultTelegramContext);
-  }
-
-  if (
-    have(
-      "WHATSAPP_ACCESS_TOKEN",
-      "WHATSAPP_PHONE_NUMBER_ID",
-      "WHATSAPP_APP_SECRET",
-      "WHATSAPP_VERIFY_TOKEN",
-    )
-  ) {
-    // Unlike Slack/Discord (outbound), WhatsApp adds an INBOUND webhook HTTP
-    // server. It listens on Railway's injected `$PORT` (the public domain
-    // routes there); locally it defaults to 3000. Fail loud on a malformed
-    // PORT rather than letting `Number("abc")` → NaN reach `server.listen()`.
-    const port = process.env.PORT ? Number(process.env.PORT) : 3000;
-    if (!Number.isInteger(port) || port < 0) {
-      console.error(
-        `Invalid PORT: "${process.env.PORT}" is not a valid port number`,
-      );
-      process.exit(1);
-    }
-    adapters.push(
-      whatsapp({
-        accessToken: required("WHATSAPP_ACCESS_TOKEN"),
-        phoneNumberId: required("WHATSAPP_PHONE_NUMBER_ID"),
-        appSecret: required("WHATSAPP_APP_SECRET"),
-        verifyToken: required("WHATSAPP_VERIFY_TOKEN"),
-        port,
-        path: process.env.WHATSAPP_PATH ?? "/webhook",
-      }),
-    );
-    tools.push(...defaultWhatsAppTools);
-    context.push(...defaultWhatsAppContext);
-  }
-
   if (adapters.length === 0) {
     console.error(
-      "No platform secrets found. Set SLACK_BOT_TOKEN + SLACK_APP_TOKEN, " +
-        "DISCORD_BOT_TOKEN + DISCORD_APP_ID, TELEGRAM_BOT_TOKEN, " +
-        "and/or the WHATSAPP_* vars (see README).",
+      "No platform secrets found. Set SLACK_BOT_TOKEN + SLACK_APP_TOKEN " +
+        "(see README / setup.md).",
     );
     process.exit(1);
   }
@@ -202,10 +124,9 @@ async function main() {
     // guidance; `appContext` adds identity + triage policy.
     tools,
     context,
-    // Slash commands (`/agent`, `/triage`, `/preview`, `/file-issue`). For Slack
-    // each must ALSO be declared in the app config (or paste the manifest); Discord
-    // and Telegram register them up front. The engine routes by name; adapters that
-    // can't take commands ignore them.
+    // Slash commands (`/agent`, `/triage`). For Slack each must ALSO be
+    // declared in the app config (or paste the manifest). The engine routes
+    // by name; adapters that can't take commands ignore them.
     commands: appCommands,
   });
 
@@ -231,12 +152,6 @@ async function main() {
         .catch(() => {});
     }
   });
-
-  // Modal demo (cont.) — handle the /file-issue submission. The handler lives in
-  // `modals/file-issue.tsx` (extracted + unit-tested): it validates, then
-  // fire-and-forgets the agent run so the submission can be ack'd within Slack's
-  // ~3s view_submission deadline (awaiting the run blows it → Slack double-files).
-  bot.onModalSubmit(FILE_ISSUE_CALLBACK, fileIssueSubmit);
 
   // Slack-only nicety: personalize the assistant-pane prompt chips for the
   // opener. Harmless elsewhere — `onThreadStarted` only fires from adapters
