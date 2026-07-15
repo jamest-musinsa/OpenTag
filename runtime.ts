@@ -47,8 +47,10 @@ import {
 } from "@copilotkit/runtime/v2";
 import { createCopilotNodeListener } from "@copilotkit/runtime/v2/node";
 import { chat } from "@tanstack/ai";
-import { openaiText } from "@tanstack/ai-openai";
-import { webSearchTool } from "@tanstack/ai-openai/tools";
+import { anthropicText } from "@tanstack/ai-anthropic";
+import { webSearchTool as anthropicWebSearchTool } from "@tanstack/ai-anthropic/tools";
+import { openaiText, createOpenaiChatCompletions } from "@tanstack/ai-openai";
+import { webSearchTool as openaiWebSearchTool } from "@tanstack/ai-openai/tools";
 import { createMCPClient } from "@tanstack/ai-mcp";
 
 const LINEAR_TEAM_KEY = process.env["LINEAR_TEAM_KEY"] ?? "CPK";
@@ -235,16 +237,54 @@ const SYSTEM_PROMPT = [
   "'I'll need approval' disclaimer to a pure render or read.",
 ].join("\n");
 
-// OpenAI-only here: web search is an OpenAI hosted (provider) tool, so this
-// agent runs on the OpenAI Responses API via TanStack AI's `openaiText`
-// adapter. Override the model with AGENT_MODEL (a bare OpenAI id, or
-// "openai/<id>" — the prefix is stripped); defaults to gpt-5.5. The cast is
-// needed because AGENT_MODEL is dynamic and `openaiText` types its argument to
-// the known OpenAI model literals.
-const model = (process.env["AGENT_MODEL"] ?? "openai/gpt-5.5").replace(
-  /^openai\//,
-  "",
-) as Parameters<typeof openaiText>[0];
+// Model/provider resolution. AGENT_MODEL is "provider/model":
+//   - "anthropic/claude-opus-4-8" — Claude via the Anthropic API.
+//   - "openai/gpt-5.5"            — OpenAI via the Responses API.
+//   - "local/<model>" (alias "ollama/<model>") — an OPEN-SOURCE model served
+//     by any OpenAI-compatible server (Ollama, vLLM, LM Studio, LiteLLM,
+//     OpenRouter, …) via the Chat Completions API. The endpoint comes from
+//     LOCAL_LLM_BASE_URL (default: Ollama's http://localhost:11434/v1) and
+//     the key from LOCAL_LLM_API_KEY (most local servers ignore it).
+// A bare id also works (a "claude-*" id implies Anthropic). With no
+// AGENT_MODEL, pick by which API key is present: ANTHROPIC_API_KEY →
+// claude-opus-4-8, otherwise openai/gpt-5.5. Web search is a hosted provider
+// tool on the Anthropic/OpenAI paths; local servers have no hosted search,
+// so that tool is simply omitted there. The casts below are needed because
+// AGENT_MODEL is dynamic and the adapters type their argument to the known
+// model literals.
+type AgentProvider = "anthropic" | "openai" | "local";
+
+function resolveAgentModel(): { provider: AgentProvider; model: string } {
+  const raw = process.env["AGENT_MODEL"];
+  if (raw) {
+    if (raw.startsWith("anthropic/")) {
+      return { provider: "anthropic", model: raw.slice("anthropic/".length) };
+    }
+    if (raw.startsWith("openai/")) {
+      return { provider: "openai", model: raw.slice("openai/".length) };
+    }
+    if (raw.startsWith("local/")) {
+      return { provider: "local", model: raw.slice("local/".length) };
+    }
+    if (raw.startsWith("ollama/")) {
+      return { provider: "local", model: raw.slice("ollama/".length) };
+    }
+    return {
+      provider: raw.startsWith("claude") ? "anthropic" : "openai",
+      model: raw,
+    };
+  }
+  if (process.env["ANTHROPIC_API_KEY"]) {
+    return { provider: "anthropic", model: "claude-opus-4-8" };
+  }
+  return { provider: "openai", model: "gpt-5.5" };
+}
+
+const { provider, model } = resolveAgentModel();
+
+/** OpenAI-compatible endpoint for the "local" (open-source model) provider. */
+const LOCAL_LLM_BASE_URL =
+  process.env["LOCAL_LLM_BASE_URL"] ?? "http://localhost:11434/v1";
 
 // Factory mode: we own the LLM call (TanStack AI `chat()`); BuiltInAgent owns
 // the AG-UI run lifecycle and converts TanStack's stream into AG-UI events.
@@ -299,17 +339,44 @@ const agent = new BuiltInAgent({
           `never invent data or claim a write/read succeeded.`
         : "";
 
+    // Adapter + hosted web-search tool for the resolved provider. Both are
+    // built per run inside the factory so a missing API key fails the turn
+    // (with a clear error) instead of preventing the process from booting.
+    // The "local" provider speaks the Chat Completions API against any
+    // OpenAI-compatible server (Ollama/vLLM/LM Studio/…) and has no hosted
+    // web-search tool, so none is added there.
+    const adapter =
+      provider === "anthropic"
+        ? anthropicText(model as Parameters<typeof anthropicText>[0])
+        : provider === "local"
+          ? createOpenaiChatCompletions(
+              model as Parameters<typeof createOpenaiChatCompletions>[0],
+              process.env["LOCAL_LLM_API_KEY"] ?? "local",
+              { baseURL: LOCAL_LLM_BASE_URL },
+            )
+          : openaiText(model as Parameters<typeof openaiText>[0]);
+    const webSearch =
+      provider === "anthropic"
+        ? anthropicWebSearchTool({
+            type: "web_search_20250305",
+            name: "web_search",
+          })
+        : provider === "openai"
+          ? openaiWebSearchTool({ type: "web_search" })
+          : null;
+
     return chat({
-      adapter: openaiText(model),
+      adapter: adapter as Parameters<typeof chat>[0]["adapter"],
       messages,
       systemPrompts: [SYSTEM_PROMPT + availabilityNote, ...systemPrompts],
-      // `web_search` is an OpenAI provider tool (run server-side by OpenAI);
-      // `clientTools` are the bot's frontend tools (issue/page cards, charts,
-      // confirm_write HITL) forwarded on every run — passed as client-side
-      // tools so the model can call them and the bot renders/gates them via
-      // the AG-UI client-tool round-trip. MCP tools come in via `mcp` below.
+      // `web_search` is a hosted provider tool (run server-side by Anthropic
+      // or OpenAI); `clientTools` are the bot's frontend tools (issue/page
+      // cards, charts, confirm_write HITL) forwarded on every run — passed as
+      // client-side tools so the model can call them and the bot renders/
+      // gates them via the AG-UI client-tool round-trip. MCP tools come in
+      // via `mcp` below.
       tools: [
-        webSearchTool({ type: "web_search" }),
+        ...(webSearch ? [webSearch as never] : []),
         ...(clientTools as never[]),
       ],
       ...(clients.length > 0 ? { mcp: { clients } } : {}),
@@ -339,7 +406,7 @@ createServer(listener).listen(port, () => {
     process.env["NOTION_MCP_AUTH_TOKEN"] ? "Notion" : null,
   ].filter(Boolean);
   console.log(
-    `[slack-runtime] agent "triage" ready · MCP: ${
+    `[slack-runtime] agent "triage" ready · model: ${provider}/${model} · MCP: ${
       connected.length ? connected.join(", ") : "none"
     }`,
   );
