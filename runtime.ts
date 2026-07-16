@@ -365,9 +365,21 @@ const agent = new BuiltInAgent({
           ? openaiWebSearchTool({ type: "web_search" })
           : null;
 
+    // Some open-source chat templates (Qwen-style among them) reject a
+    // history whose first non-system turn is the assistant — in Slack DMs the
+    // bot's canned greeting always comes first, which surfaces as an LM Studio
+    // "No user query found in messages" template error. The greeting carries
+    // no context, so on the local path drop everything before the first user
+    // turn.
+    const firstUserIdx = messages.findIndex((m) => m.role === "user");
+    const localSafeMessages =
+      provider === "local" && firstUserIdx > 0
+        ? messages.slice(firstUserIdx)
+        : messages;
+
     return chat({
       adapter: adapter as Parameters<typeof chat>[0]["adapter"],
-      messages,
+      messages: localSafeMessages,
       systemPrompts: [SYSTEM_PROMPT + availabilityNote, ...systemPrompts],
       // `web_search` is a hosted provider tool (run server-side by Anthropic
       // or OpenAI); `clientTools` are the bot's frontend tools (issue/page
